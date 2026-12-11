@@ -125,7 +125,7 @@ for t in pc sp; do
   done
 done
 
-uid="$(docker compose exec -T shop python3 -c 'print([l.split()[1] for l in open("/proc/1/status") if l.startswith("Uid:")][0])' | /usr/bin/tr -d '\r')"
+uid="$(docker compose exec -T shop python3 -c 'print([l.split()[1] for l in open("/proc/1/status") if l.startswith("Uid:")][0])' | tr -d '\r')"
 [[ "$uid" =~ ^[0-9]+$ && "$uid" != "0" ]] || fail "shop PID 1 must run as a non-root uid (got '${uid}')"
 for f in /app/pay/checkout-pc.js /app/pay/checkout-sp.js /app/pay.manifest.json; do
   out="$(docker compose exec -T -u "$uid" shop sh -c 'if cat /dev/null >> "$1"; then echo WRITABLE; else echo DENIED; fi' sh "$f" 2>&1 || true)"
@@ -244,6 +244,19 @@ gw = ports(gw_cid)
 b = [x for v in gw.values() if v for x in v]
 if len(b) != 1 or b[0].get("HostIp") != "127.0.0.1" or b[0].get("HostPort") != port:
     sys.exit(f"FAIL: gateway must publish only 127.0.0.1:{port}, got {gw}")
+def nets(cid):
+    out = subprocess.check_output(["docker", "inspect", "-f", "{{json .NetworkSettings.Networks}}", cid], text=True)
+    return set((json.loads(out) or {}).keys())
+db_nets = nets(db_cid)
+gw_nets = nets(gw_cid)
+if not db_nets or not gw_nets:
+    sys.exit(f"FAIL: missing network attachment (db={db_nets}, gateway={gw_nets})")
+if db_nets & gw_nets:
+    sys.exit(f"FAIL: db and gateway share networks: {sorted(db_nets & gw_nets)}")
+for n in sorted(db_nets):
+    internal = subprocess.check_output(["docker", "network", "inspect", "-f", "{{.Internal}}", n], text=True).strip()
+    if internal != "true":
+        sys.exit(f"FAIL: db network {n} must be internal (Internal={internal})")
 PY
 
 docker compose exec -T shop python3 - <<'PY'
