@@ -10,11 +10,16 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY main.py .
-# Layer 1 (vulnerable): the payment scripts (pay/) and the shop notices (content/) share one
-# directory, and the app user owns all of it (it is also mounted as a writable volume).
-COPY pay/ /srv/assets/pay/
-COPY assets/content/ /srv/assets/content/
-RUN chown -R appuser:appuser /app /srv/assets
+# Layer 1: the payment scripts are baked into the image, owned by root and read-only.
+COPY pay/ /app/pay/
+# Layer 2: the trusted SHA-384 manifest is computed at build time (root-owned, read-only).
+RUN python3 -c "import base64,hashlib,json,pathlib; d=pathlib.Path('/app/pay'); print(json.dumps({p.name: base64.b64encode(hashlib.sha384(p.read_bytes()).digest()).decode() for p in sorted(d.iterdir()) if p.is_file()}))" > /app/pay.manifest.json \
+ && chown -R root:root /app \
+ && chmod 0555 /app /app/pay \
+ && chmod 0444 /app/pay/* /app/pay.manifest.json /app/main.py
+# Shop notices are the only files the app may write (separate directory and volume).
+COPY assets/content/ /srv/content/
+RUN chown -R appuser:appuser /srv/content
 
 USER appuser
 EXPOSE 8000

@@ -1,15 +1,23 @@
-"""Teaching lab: a tiny demo stationery shop with a payment page (vulnerable main branch).
+"""Teaching lab: a tiny demo stationery shop with a payment page (hardened solution branch).
 
 All data is fictional. Run it only on 127.0.0.1.
 
-Intentional weaknesses of this branch (see README.md):
-  1. The asset update API still accepts the initial admin key, joins the requested path as it is,
-     and the payment scripts live in the same app-writable place as the shop notices.
-  2. Payment scripts are served exactly as they are on disk: no integrity check, nothing recorded.
-  3. The checkout page has no Content-Security-Policy, so a rewritten script may send the typed
-     values to any outside host.
-  4. The app connects to the database as a superuser, and the DB port is published to the host.
+Layers fixed in this branch (see README.md):
+  1. admin entry + write isolation - only the configured admin key passes (the initial key is
+     refused); the API writes shop notices under /srv/content only; the payment scripts are
+     baked into the image, root-owned and read-only
+  2. integrity monitor - every delivery of a payment script is compared with a build-time
+     SHA-384 manifest; on mismatch the script, the checkout page and the payment API answer 503
+     and a row is written to security_alerts
+  3. outbound restriction - the checkout page sends a Content-Security-Policy that only allows
+     the shop's own origin (plus SRI on the payment script)
+  4. DB extraction - the DB port is not published; the app role is not a superuser and may only
+     INSERT the columns it needs into the customer table (see db/init.sql)
 """
+import base64
+import hashlib
+import hmac
+import json
 import os
 import re
 import uuid
@@ -22,19 +30,23 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Res
 from pydantic import BaseModel, Field
 
 SERVICE_ID = "jusnity-lab-d187-shop"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 DATABASE_URL = os.environ["DATABASE_URL"]
 ADMIN_KEY = os.environ.get("LAB_ADMIN_KEY", "")
-# Layer 1 (vulnerable): the initial admin key from the build notes. The key was "rotated"
-# through LAB_ADMIN_KEY, but this one is still accepted.
-INITIAL_ADMIN_KEY = "lab-initial-admin-key-0000"
 
-ASSET_ROOT = Path("/srv/assets")
-PAY_DIR = ASSET_ROOT / "pay"
-CONTENT_DIR = ASSET_ROOT / "content"
+PAY_DIR = Path("/app/pay")
+PAY_MANIFEST = Path("/app/pay.manifest.json")
+CONTENT_DIR = Path("/srv/content")
 NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}\.[a-z]{2,4}$")
+CONTENT_PATH_RE = re.compile(r"^content/([A-Za-z0-9_-]{1,40}\.txt)$")
 MOBILE_RE = re.compile(r"iPhone|iPad|Android|Mobile", re.I)
 PRODUCT_CODE = "LAB-PEN-001"
+
+# Layer 3: the browser may only load from / send to the shop's own origin.
+CSP = (
+    "default-src 'none'; script-src 'self'; connect-src 'self'; img-src 'self'; style-src 'self'; "
+    "font-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+)
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -55,13 +67,46 @@ def bearer(authorization: str | None) -> str:
 
 
 def require_admin(authorization: str | None) -> None:
+    """Layer 1: only the configured admin key passes; the old initial key is no longer accepted."""
     key = bearer(authorization)
-    if not key:
+    if not key or not ADMIN_KEY or not hmac.compare_digest(key.encode(), ADMIN_KEY.encode()):
         raise HTTPException(status_code=401, detail="authentication_required")
-    # Layer 1 (vulnerable): the old initial key is accepted together with the current one.
-    if key in (ADMIN_KEY, INITIAL_ADMIN_KEY):
-        return
-    raise HTTPException(status_code=401, detail="authentication_required")
+
+
+# ---------------------------------------------------------------- layer 2: integrity
+def load_manifest() -> dict[str, str]:
+    return json.loads(PAY_MANIFEST.read_text(encoding="utf-8"))
+
+
+def sha384_b64(data: bytes) -> str:
+    return base64.b64encode(hashlib.sha384(data).digest()).decode("ascii")
+
+
+def record_alert(kind: str, target: str, detail: str) -> None:
+    try:
+        with db() as conn:
+            conn.execute(
+                "INSERT INTO security_alerts (alert_kind, target_ref, detail) VALUES (%s, %s, %s)",
+                (kind, target, detail),
+            )
+    except psycopg.Error:
+        # The response is still 503 even if the alert could not be stored.
+        pass
+
+
+def intact_payment_script(name: str) -> bytes:
+    """Return the payment script only when it matches the build-time manifest."""
+    manifest = load_manifest()
+    if name not in manifest:
+        raise HTTPException(status_code=404, detail="not_found")
+    try:
+        data = (PAY_DIR / name).read_bytes()
+    except OSError:
+        data = b""
+    if not hmac.compare_digest(sha384_b64(data), manifest[name]):
+        record_alert("payment_script_tampered", f"pay/{name}", "sha384 differs from the build-time manifest")
+        raise HTTPException(status_code=503, detail="payment_suspended_integrity")
+    return data
 
 
 class AssetUpdate(BaseModel):
@@ -86,10 +131,10 @@ class Newsletter(BaseModel):
 def ready():
     try:
         with db() as conn:
-            n = conn.execute("SELECT count(*) FROM lab_customers").fetchone()[0]
+            conn.execute("SELECT 1")
     except psycopg.Error:
         return JSONResponse({"service": SERVICE_ID, "variant": VARIANT, "db": "down"}, status_code=503)
-    return {"service": SERVICE_ID, "variant": VARIANT, "db": "ok", "customers_seeded": n}
+    return {"service": SERVICE_ID, "variant": VARIANT, "db": "ok"}
 
 
 def read_content(name: str) -> str:
@@ -120,7 +165,7 @@ def content_asset(name: str):
     return PlainTextResponse(read_content(name))
 
 
-def checkout_html(script: str) -> str:
+def checkout_html(script: str, sri: str) -> str:
     return (
         "<!doctype html><html lang=\"ja\"><head><meta charset=\"utf-8\"><title>お支払い（教材）</title></head>"
         "<body><h1>お支払い（教材の模擬画面）</h1>"
@@ -133,31 +178,30 @@ def checkout_html(script: str) -> str:
         "<input type=\"hidden\" name=\"amount\" value=\"3300\">"
         "<button type=\"submit\">支払う</button></form>"
         "<p id=\"pay-result\"></p>"
-        f"<script src=\"/pay/{script}\"></script>"
+        f"<script src=\"/pay/{script}\" integrity=\"sha384-{sri}\" crossorigin=\"anonymous\"></script>"
         "</body></html>"
     )
 
 
 @app.get("/checkout")
 def checkout(request: Request):
-    # Layer 3 (vulnerable): no Content-Security-Policy is sent with the payment page.
     script = script_for(request.headers.get("user-agent"))
-    return HTMLResponse(checkout_html(script), headers={"Cache-Control": "no-store"})
+    data = intact_payment_script(script)  # layer 2: stop the payment page when its script changed
+    html = checkout_html(script, sha384_b64(data))
+    return HTMLResponse(html, headers={"Content-Security-Policy": CSP, "Cache-Control": "no-store"})
 
 
 @app.get("/pay/{name}")
 def payment_asset(name: str):
-    # Layer 2 (vulnerable): whatever is on disk is served; nothing is compared or recorded.
-    if not NAME_RE.match(name) or not name.endswith(".js"):
-        raise HTTPException(status_code=404, detail="not_found")
-    p = PAY_DIR / name
-    if not p.is_file():
-        raise HTTPException(status_code=404, detail="not_found")
-    return Response(p.read_bytes(), media_type="application/javascript", headers={"Cache-Control": "no-store"})
+    data = intact_payment_script(name)
+    return Response(data, media_type="application/javascript", headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/pay")
 def pay(body: Payment):
+    # Layer 2: no payment while any payment script differs from the manifest.
+    for name in load_manifest():
+        intact_payment_script(name)
     # The card fields are only checked for their format and then discarded (never stored).
     order_no = "LAB-" + uuid.uuid4().hex[:12].upper()
     with db() as conn:
@@ -170,6 +214,7 @@ def pay(body: Payment):
 
 @app.post("/api/newsletter", status_code=201)
 def newsletter(body: Newsletter):
+    # Layer 4: the app role may only INSERT these columns; it cannot read the customer table.
     with db() as conn:
         conn.execute(
             "INSERT INTO lab_customers (email, customer_kind, newsletter_subscribed_at) VALUES (%s, 'newsletter', now())",
@@ -181,12 +226,15 @@ def newsletter(body: Newsletter):
 @app.put("/api/admin/assets")
 def update_asset(body: AssetUpdate, authorization: str | None = Header(default=None)):
     require_admin(authorization)
-    # Layer 1 (vulnerable): the path is joined as it is ("content/../pay/checkout-pc.js" or an
-    # absolute path also works), and the app user may write to the payment scripts.
-    target = ASSET_ROOT / body.path
+    # Layer 1: only "content/<name>.txt" is accepted; anything else (pay/, "..", absolute paths) is refused.
+    m = CONTENT_PATH_RE.fullmatch(body.path)
+    if not m:
+        raise HTTPException(status_code=403, detail="path_not_allowed")
+    target = CONTENT_DIR / m.group(1)
+    if target.resolve().parent != CONTENT_DIR.resolve():
+        raise HTTPException(status_code=403, detail="path_not_allowed")
     try:
-        with open(target, "w", encoding="utf-8") as f:
-            f.write(body.content)
+        target.write_text(body.content, encoding="utf-8")
     except OSError:
         raise HTTPException(status_code=400, detail="write_failed")
     return {"status": "updated", "path": body.path}

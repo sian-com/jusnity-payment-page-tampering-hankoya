@@ -1,4 +1,4 @@
-name: jusnity-lab-d187-main
+name: jusnity-lab-d187-solution
 
 services:
   db:
@@ -9,10 +9,9 @@ services:
       POSTGRES_PASSWORD: lab_pg_root_demo_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
-    # Layer 4 (vulnerable): the database port is published to the host, and every service
-    # shares one network (the gateway side can reach the database too).
-    ports:
-      - "127.0.0.1:${LAB_DB_PORT:-24381}:5432"
+    # Layer 4: no host port; the database sits on the internal backend network only.
+    networks:
+      - backend
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_shop"]
       interval: 2s
@@ -25,13 +24,16 @@ services:
       DATABASE_URL: postgresql://lab_shop_app:lab_shop_app_demo_pass@db:5432/lab_shop
       LAB_ADMIN_KEY: lab_admin_rotated_demo_key_change_me
     volumes:
-      # Layer 1 (vulnerable): payment scripts and shop notices share one writable volume.
-      - lab_assets:/srv/assets
+      # Layer 1: only the shop notices live on a writable volume; payment scripts stay in the image.
+      - lab_content:/srv/content
     depends_on:
       db:
         condition: service_healthy
     expose:
       - "8000"
+    networks:
+      - frontend
+      - backend
 
   gateway:
     image: nginx:1.27-alpine
@@ -41,6 +43,13 @@ services:
       - shop
     ports:
       - "127.0.0.1:${LAB_PORT:-24380}:8080"
+    networks:
+      - frontend
 
 volumes:
-  lab_assets:
+  lab_content:
+
+networks:
+  frontend:
+  backend:
+    internal: true

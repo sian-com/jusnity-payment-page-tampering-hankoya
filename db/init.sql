@@ -1,8 +1,9 @@
--- Teaching lab database (vulnerable main branch). All rows are fictional.
+-- Teaching lab database (hardened solution branch). All rows are fictional.
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
--- Layer 4 (vulnerable): the web app connects with a superuser role.
-CREATE ROLE lab_shop_app LOGIN SUPERUSER PASSWORD 'lab_shop_app_demo_pass';
+-- Layer 4: the web app role is an ordinary role (no superuser, no role / database creation).
+CREATE ROLE lab_shop_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
+    PASSWORD 'lab_shop_app_demo_pass';
 
 CREATE TABLE lab_products (
     product_code text PRIMARY KEY,
@@ -80,3 +81,18 @@ VALUES
     ('M-000106', 'member', '伊藤 彩', '000-0006', '東京都サンプル区みほん町6-6-6', '090-0000-0016', '03-0000-0016',
      'aya.ito@example.invalid', '女性', '1995-01-20', 'デモ設計事務所（架空）', '企画課', 'lab_ito',
      crypt('lab-demo-pass-0016', gen_salt('bf', 8)), 8800, '2026-06-01 11:00+09', NULL, '2026-06-01 11:00+09', NULL);
+
+-- Layer 4: least privilege. The app may read the product list and INSERT only the columns it
+-- needs. It can not read, COPY, UPDATE or DELETE customers, orders or alerts.
+REVOKE ALL ON DATABASE lab_shop FROM PUBLIC;
+GRANT CONNECT ON DATABASE lab_shop TO lab_shop_app;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC;
+GRANT USAGE ON SCHEMA public TO lab_shop_app;
+GRANT SELECT ON lab_products TO lab_shop_app;
+GRANT INSERT (order_no, product_code, amount, device) ON lab_orders TO lab_shop_app;
+GRANT INSERT (email, customer_kind, newsletter_subscribed_at) ON lab_customers TO lab_shop_app;
+GRANT INSERT (alert_kind, target_ref, detail) ON security_alerts TO lab_shop_app;
+GRANT USAGE ON SEQUENCE lab_orders_order_id_seq, lab_customers_customer_id_seq, security_alerts_alert_id_seq
+    TO lab_shop_app;
